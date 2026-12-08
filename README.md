@@ -32,11 +32,28 @@ Limits take effect the next time a container mounting the volume is (re)started,
 The CSI driver is responsible for computing the limit values — from PVC annotations, StorageClass parameters, or any
 other source. `nri-volume-qos` has no opinion on where they come from.
 
+### Pod annotations
+
+A pod can set the same `qos.linbit.com/{rbps,wbps,riops,wiops}` keys as annotations. They apply to every CSI volume of
+the pod and override the limits from the `VolumeAttachment`, higher or lower, for the keys they set. Keys not set on
+the pod keep the `VolumeAttachment` value. `0` means not set, so to lift a limit set a high value. For volumes without
+limits of their own, the device is taken from `linstor.csi.linbit.com/device-path`. Invalid values are logged and
+ignored. Like all limits, they take effect when a container is (re)started, or at once with [live updates](#live-updates).
+
+```yaml
+metadata:
+  annotations:
+    qos.linbit.com/riops: "3000"
+    qos.linbit.com/rbps: 200Mi
+```
+
 ### Live updates
 
-With `--live-updates` the plugin also changes `io.max` of running containers, without a restart, when the
-`qos.linbit.com/*` metadata of a `VolumeAttachment` on its node changes, or such a `VolumeAttachment` is added (it can
-reach the plugin after the container was created).
+With `--live-updates` the plugin also changes `io.max` of running containers, without a restart, when:
+
+- a `qos.linbit.com/*` annotation of a pod on its node changes,
+- the `qos.linbit.com/*` metadata or the device path of a `VolumeAttachment` on its node changes, or such a
+  `VolumeAttachment` is added (it can reach the plugin after the container was created).
 
 It writes all four keys of each limited device, `max` for keys without a limit, and `max` for all keys of a device that
 has no limits any more. The update goes through the runtime (NRI `UpdateContainers`), so the runtime keeps the container
@@ -138,8 +155,9 @@ The plugin binary accepts the following flags:
      whose name is the PV name; the matching `VolumeAttachment` is found by scanning the cache for a VA on this
      node with that PV name.
 
-3. For each CSI volume found, the plugin reads IO limit metadata from the cached `VolumeAttachment`, resolves the
-   block device `major:minor` by `stat`-ing the device path, and accumulates `io.max` entries.
+3. For each CSI volume found, the plugin reads IO limit metadata from the cached `VolumeAttachment`, replaces it
+   with the pod annotation limits where those are set, resolves the block device `major:minor` by `stat`-ing the
+   device path, and accumulates `io.max` entries.
 
 4. The plugin returns a `ContainerAdjustment` with `Unified["io.max"]` set to the collected entries. The container
    runtime applies them to the container cgroup at creation time.

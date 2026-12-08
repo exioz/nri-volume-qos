@@ -19,25 +19,60 @@ const (
 )
 
 func TestCreateContainerIOMax(t *testing.T) {
+	devicePath := map[string]string{linstorDevicePathKey: "/dev/drbd1000"}
+
 	cases := []struct {
-		name     string
-		metadata map[string]string
-		want     string
+		name        string
+		metadata    map[string]string
+		annotations map[string]string
+		want        string
 	}{
 		{
-			name: "no limits",
+			name:     "no limits",
+			metadata: devicePath,
 		},
 		{
 			name:     "volume attachment limits",
 			metadata: map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "3000"},
 			want:     "0:0 riops=3000",
 		},
+		{
+			name:        "pod annotation limits",
+			metadata:    devicePath,
+			annotations: map[string]string{"qos.linbit.com/riops": "1000", "qos.linbit.com/wbps": "100Mi"},
+			want:        "0:0 wbps=104857600 riops=1000",
+		},
+		{
+			name: "pod annotations override volume limits",
+			metadata: map[string]string{
+				"qos.linbit.com/device": "/dev/drbd1000",
+				"qos.linbit.com/riops":  "3000",
+				"qos.linbit.com/rbps":   "200Mi",
+			},
+			annotations: map[string]string{"qos.linbit.com/riops": "1000", "qos.linbit.com/rbps": "500Mi"},
+			want:        "0:0 rbps=524288000 riops=1000",
+		},
+		{
+			name:        "invalid annotation is ignored",
+			metadata:    devicePath,
+			annotations: map[string]string{"qos.linbit.com/riops": "fast"},
+		},
+		{
+			name:        "unrelated annotations",
+			metadata:    devicePath,
+			annotations: map[string]string{"example.com/foo": "bar"},
+		},
+		{
+			name:        "no device path",
+			metadata:    map[string]string{},
+			annotations: map[string]string{"qos.linbit.com/riops": "1000"},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newTestPlugin(t, tc.metadata)
-			pod := &api.PodSandbox{Uid: testUID, Name: "pod", Namespace: "ns"}
+			pod := &api.PodSandbox{Uid: testUID, Name: "pod", Namespace: "ns", Annotations: tc.annotations}
 
 			adj, _, err := p.CreateContainer(context.Background(), pod, &api.Container{Name: "ctr"})
 			if err != nil {

@@ -8,8 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `--live-updates` updates `io.max` of running containers when the
-  `VolumeAttachment` limits of their volumes change, without a restart.
+- Pod annotations `qos.linbit.com/{rbps,wbps,riops,wiops}` set IO limits for all
+  CSI volumes of the pod. They override the `VolumeAttachment` limits for the
+  keys they set.
+- `--live-updates` updates `io.max` of running containers when their pod
+  annotations or `VolumeAttachment` limits change, without a restart.
   `--live-updates=dry-run` only logs the changes. The option needs `list` and
   `watch` on pods, which the chart and the manifest now grant.
 

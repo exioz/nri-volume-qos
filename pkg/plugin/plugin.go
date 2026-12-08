@@ -24,6 +24,10 @@ import (
 
 const vaByNodeAndPV = "vaByNodeAndPV"
 
+// linstorDevicePathKey is set by linstor-csi on every VolumeAttachment, also on
+// volumes without IO limits of their own.
+const linstorDevicePathKey = "linstor.csi.linbit.com/device-path"
+
 // Options configures the Plugin.
 type Options struct {
 	K8s            kubernetes.Interface
@@ -41,7 +45,8 @@ type Options struct {
 }
 
 // Plugin is an NRI plugin that applies cgroupv2 io.max limits to containers
-// whose CSI volumes carry IO limit metadata in their VolumeAttachment.
+// whose CSI volumes carry IO limit metadata in their VolumeAttachment, or whose
+// pod carries qos.linbit.com/* annotations.
 type Plugin struct {
 	stub            stub.Stub
 	nodeName        string
@@ -126,7 +131,7 @@ func (p *Plugin) Run(ctx context.Context) error {
 // Unified map; the runtime writes them to the container cgroup at creation
 // time, so we never touch the cgroup filesystem directly.
 func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	limits, _ := p.resolveIOLimits(pod, container.GetName())
+	limits, _ := p.resolveIOLimits(pod, container.GetName(), pod.GetAnnotations())
 	return ioMaxAdjustment(pod, container, limits), nil, nil
 }
 
@@ -160,12 +165,21 @@ func ioMaxAdjustment(pod *api.PodSandbox, container *api.Container, limits []ioL
 // is necessary because raw block-device volumes appear only in the NRI device
 // section without any CSI-identifying information.
 //
-// unresolved lists the PVs whose VolumeAttachment or device was not found.
-func (p *Plugin) resolveIOLimits(pod *api.PodSandbox, containerName string) (limits []ioLimit, unresolved []string) {
+// annotations are the pod annotations to use. unresolved lists the PVs whose
+// VolumeAttachment or device was not found.
+func (p *Plugin) resolveIOLimits(pod *api.PodSandbox, containerName string, annotations map[string]string) (limits []ioLimit, unresolved []string) {
 	// Not klog.LoggerWithValues: it drops the values without contextual logging.
 	log := klog.Background().WithValues(
 		"pod", klog.KRef(pod.GetNamespace(), pod.GetName()),
 		"container", containerName)
+
+	// Pod annotations apply to every CSI volume of the pod and override the
+	// VolumeAttachment limits they set.
+	podLimits, err := meta.ParseLimits(annotations)
+	if err != nil {
+		log.Error(err, "Ignoring invalid IO limit annotations")
+		podLimits = meta.Limits{}
+	}
 
 	podDir := filepath.Join(p.kubeletPodsDir, pod.GetUid())
 	log.V(4).Info("Scanning kubelet pod directory", "podDir", podDir)
@@ -174,7 +188,7 @@ func (p *Plugin) resolveIOLimits(pod *api.PodSandbox, containerName string) (lim
 		filepath.Join(podDir, "volumes", "kubernetes.io~csi"),
 		filepath.Join(podDir, "volumeDevices", "kubernetes.io~csi"),
 	} {
-		l, u := p.scanCSIDir(log, csiDir)
+		l, u := p.scanCSIDir(log, csiDir, podLimits)
 		limits = append(limits, l...)
 		unresolved = append(unresolved, u...)
 	}
@@ -188,7 +202,7 @@ func (p *Plugin) resolveIOLimits(pod *api.PodSandbox, containerName string) (lim
 // mount directories (.../volumes/kubernetes.io~csi/<pvName>/) and block-device
 // symlinks (.../volumeDevices/kubernetes.io~csi/<pvName>) after the PV name,
 // so we can look up the VolumeAttachment directly from the index.
-func (p *Plugin) scanCSIDir(log klog.Logger, dir string) (limits []ioLimit, unresolved []string) {
+func (p *Plugin) scanCSIDir(log klog.Logger, dir string, podLimits meta.Limits) (limits []ioLimit, unresolved []string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -211,6 +225,13 @@ func (p *Plugin) scanCSIDir(log klog.Logger, dir string) (limits []ioLimit, unre
 		log.V(4).Info("Resolved VolumeAttachment", "pvName", pvName, "attachmentID", va.Name)
 
 		ml, ok := meta.FromMap(va.Status.AttachmentMetadata)
+		if podLimits != (meta.Limits{}) {
+			ml = ml.Override(podLimits)
+			if ml.Device == "" {
+				ml.Device = va.Status.AttachmentMetadata[linstorDevicePathKey]
+			}
+			ok = ml.Device != ""
+		}
 		if !ok {
 			log.V(4).Info("VolumeAttachment has no QoS metadata, skipping", "attachmentID", va.Name)
 			continue

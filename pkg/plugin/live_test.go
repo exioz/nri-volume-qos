@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -18,46 +19,61 @@ import (
 
 const testCtr = "ctr-1"
 
-var testSandbox = &api.PodSandbox{Id: "sandbox-1", Uid: testUID, Name: "pod", Namespace: "ns"}
+var (
+	testDevicePath = map[string]string{linstorDevicePathKey: "/dev/drbd1000"}
+	testSandbox    = &api.PodSandbox{Id: "sandbox-1", Uid: testUID, Name: "pod", Namespace: "ns"}
+)
 
 func TestLiveUpdates(t *testing.T) {
 	steps := []struct {
-		name     string
-		metadata map[string]string
-		want     []string
+		name        string
+		annotations map[string]string
+		metadata    map[string]string
+		want        []string
 	}{
 		{
-			name: "no limits",
+			name:     "no limits",
+			metadata: testDevicePath,
 		},
 		{
-			name:     "volume attachment limits added",
-			metadata: map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "3000"},
-			want:     []string{"ctr-1: 0:0 rbps=max wbps=max riops=3000 wiops=max"},
+			name:        "pod annotation added",
+			annotations: map[string]string{"qos.linbit.com/riops": "1000"},
+			metadata:    testDevicePath,
+			want:        []string{"ctr-1: 0:0 rbps=max wbps=max riops=1000 wiops=max"},
 		},
 		{
-			name:     "nothing changed",
-			metadata: map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "3000"},
+			name:        "nothing changed",
+			annotations: map[string]string{"qos.linbit.com/riops": "1000"},
+			metadata:    testDevicePath,
 		},
 		{
-			name:     "volume attachment limits changed",
+			name:        "volume attachment limit added",
+			annotations: map[string]string{"qos.linbit.com/riops": "1000"},
+			metadata:    map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "3000", "qos.linbit.com/wbps": "100Mi"},
+			want:        []string{"ctr-1: 0:0 rbps=max wbps=104857600 riops=1000 wiops=max"},
+		},
+		{
+			name:     "pod annotation removed",
 			metadata: map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "3000", "qos.linbit.com/wbps": "100Mi"},
 			want:     []string{"ctr-1: 0:0 rbps=max wbps=104857600 riops=3000 wiops=max"},
 		},
 		{
-			name: "all limits removed",
-			want: []string{"ctr-1: 0:0 rbps=max wbps=max riops=max wiops=max"},
+			name:     "all limits removed",
+			metadata: testDevicePath,
+			want:     []string{"ctr-1: 0:0 rbps=max wbps=max riops=max wiops=max"},
 		},
 		{
-			name: "still no limits",
+			name:     "still no limits",
+			metadata: testDevicePath,
 		},
 	}
 
-	l, rt := newTestLive(t, nil)
+	l, rt := newTestLive(t, testDevicePath)
 	if _, _, err := l.CreateContainer(context.Background(), testSandbox, &api.Container{Id: testCtr, Name: "ctr"}); err != nil {
 		t.Fatal(err)
 	}
-	setPod(t, l, testPod(testCtr))
 	for _, s := range steps {
+		setPodAnnotations(t, l, s.annotations)
 		setVAMetadata(t, l, s.metadata)
 		if got := reconcile(t, l, rt); !reflect.DeepEqual(got, s.want) {
 			t.Errorf("%s: got %q, want %q", s.name, got, s.want)
@@ -65,9 +81,41 @@ func TestLiveUpdates(t *testing.T) {
 	}
 }
 
+func TestLiveCreateContainerUsesCurrentAnnotations(t *testing.T) {
+	sandbox := &api.PodSandbox{Uid: testUID, Name: "pod", Namespace: "ns",
+		Annotations: map[string]string{"qos.linbit.com/riops": "1000"}}
+
+	cases := []struct {
+		name string
+		uid  string
+		want string
+	}{
+		{name: "current pod", uid: testUID, want: "0:0 riops=2000"},
+		{name: "pod with the same name", uid: "uid-2", want: "0:0 riops=1000"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, _ := newTestLive(t, testDevicePath)
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", UID: types.UID(tc.uid),
+				Annotations: map[string]string{"qos.linbit.com/riops": "2000"}}}
+			if err := l.pods.Add(pod); err != nil {
+				t.Fatal(err)
+			}
+
+			adj, _, err := l.CreateContainer(context.Background(), sandbox, &api.Container{Id: testCtr, Name: "ctr"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := adj.GetLinux().GetResources().GetUnified()["io.max"]; got != tc.want {
+				t.Errorf("io.max: got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLiveContainersFromPodStatus(t *testing.T) {
 	l, rt := newTestLive(t, map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "3000"})
-	pod := testPod(testCtr)
+	pod := testPod(nil, testCtr)
 	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{
 		{Name: "init", ContainerID: "containerd://init-1", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}},
 		{Name: "sidecar", ContainerID: "containerd://sidecar-1", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
@@ -91,14 +139,13 @@ func TestLiveContainersFromPodStatus(t *testing.T) {
 }
 
 func TestLiveDryRun(t *testing.T) {
-	l, rt := newTestLive(t, nil)
+	l, rt := newTestLive(t, testDevicePath)
 	l.dryRun = true
 	if _, _, err := l.CreateContainer(context.Background(), testSandbox, &api.Container{Id: testCtr, Name: "ctr"}); err != nil {
 		t.Fatal(err)
 	}
-	setPod(t, l, testPod(testCtr))
 
-	setVAMetadata(t, l, map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "1000"})
+	setPodAnnotations(t, l, map[string]string{"qos.linbit.com/riops": "1000"})
 	if got := reconcile(t, l, rt); got != nil {
 		t.Errorf("got %q, want no updates", got)
 	}
@@ -108,12 +155,11 @@ func TestLiveDryRun(t *testing.T) {
 }
 
 func TestLiveUpdateFailureIsRetried(t *testing.T) {
-	l, rt := newTestLive(t, nil)
+	l, rt := newTestLive(t, testDevicePath)
 	if _, _, err := l.CreateContainer(context.Background(), testSandbox, &api.Container{Id: testCtr, Name: "ctr"}); err != nil {
 		t.Fatal(err)
 	}
-	setPod(t, l, testPod(testCtr))
-	setVAMetadata(t, l, map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "1000"})
+	setPodAnnotations(t, l, map[string]string{"qos.linbit.com/riops": "1000"})
 
 	rt.err = errors.New("runc update failed")
 	if err := l.reconcile(testUID); err == nil {
@@ -129,7 +175,7 @@ func TestLiveUpdateFailureIsRetried(t *testing.T) {
 
 func TestLivePartialUpdateFailure(t *testing.T) {
 	l, rt := newTestLive(t, map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "3000"})
-	setPod(t, l, testPod(testCtr, "ctr-2"))
+	setPod(t, l, testPod(nil, testCtr, "ctr-2"))
 
 	rt.fail = map[string]bool{"ctr-2": true}
 	if err := l.reconcile(testUID); err == nil {
@@ -151,7 +197,7 @@ func TestLiveMissingVolumeAttachmentKeepsLimits(t *testing.T) {
 	if _, _, err := l.CreateContainer(context.Background(), testSandbox, &api.Container{Id: testCtr, Name: "ctr"}); err != nil {
 		t.Fatal(err)
 	}
-	setPod(t, l, testPod(testCtr))
+	setPod(t, l, testPod(nil, testCtr))
 
 	obj, _, _ := l.vaIndexer.GetByKey("csi-" + testPV)
 	if err := l.vaIndexer.Delete(obj); err != nil {
@@ -179,7 +225,7 @@ func TestLiveVolumeAttachmentAddedLater(t *testing.T) {
 	if adj != nil {
 		t.Fatalf("got adjustment %v, want none without VolumeAttachment", adj)
 	}
-	setPod(t, l, testPod(testCtr))
+	setPod(t, l, testPod(nil, testCtr))
 
 	if err := l.vaIndexer.Add(obj); err != nil {
 		t.Fatal(err)
@@ -195,17 +241,16 @@ func TestLiveVolumeAttachmentAddedLater(t *testing.T) {
 }
 
 func TestLiveContainerNotRunning(t *testing.T) {
-	l, rt := newTestLive(t, nil)
+	l, rt := newTestLive(t, testDevicePath)
 	if _, _, err := l.CreateContainer(context.Background(), testSandbox, &api.Container{Id: testCtr, Name: "ctr"}); err != nil {
 		t.Fatal(err)
 	}
-	pod := testPod()
+	pod := testPod(map[string]string{"qos.linbit.com/riops": "1000"})
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
 		Name: "ctr", ContainerID: "containerd://" + testCtr,
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
 	}}
 	setPod(t, l, pod)
-	setVAMetadata(t, l, map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "1000"})
 
 	if got := reconcile(t, l, rt); got != nil {
 		t.Errorf("got %q, want no updates", got)
@@ -308,36 +353,41 @@ func TestLiveEventHandlers(t *testing.T) {
 		queued int
 	}{
 		{
-			name: "pod annotation changed",
+			name: "pod qos annotation changed",
 			event: func(l *liveUpdater) {
-				changed := testPod(testCtr)
-				changed.Annotations = map[string]string{"example.com/foo": "bar"}
-				l.podUpdated(testPod(testCtr), changed)
+				l.podUpdated(testPod(nil, testCtr), testPod(map[string]string{"qos.linbit.com/riops": "1000"}, testCtr))
+			},
+			queued: 1,
+		},
+		{
+			name: "other pod annotation changed",
+			event: func(l *liveUpdater) {
+				l.podUpdated(testPod(nil, testCtr), testPod(map[string]string{"example.com/foo": "bar"}, testCtr))
 			},
 		},
 		{
 			name:   "container started",
-			event:  func(l *liveUpdater) { l.podUpdated(testPod(), testPod(testCtr)) },
+			event:  func(l *liveUpdater) { l.podUpdated(testPod(nil), testPod(nil, testCtr)) },
 			queued: 1,
 		},
 		{
 			name:   "container restarted",
-			event:  func(l *liveUpdater) { l.podUpdated(testPod(testCtr), testPod("ctr-2")) },
+			event:  func(l *liveUpdater) { l.podUpdated(testPod(nil, testCtr), testPod(nil, "ctr-2")) },
 			queued: 1,
 		},
 		{
 			name:   "pod deleted",
-			event:  func(l *liveUpdater) { l.podDeleted(cache.DeletedFinalStateUnknown{Obj: testPod()}) },
+			event:  func(l *liveUpdater) { l.podDeleted(cache.DeletedFinalStateUnknown{Obj: testPod(nil)}) },
 			queued: 1,
 		},
 		{
 			name:   "volume attachment limits changed",
-			event:  func(l *liveUpdater) { l.vaUpdated(va(testNode, nil), va(testNode, limited)) },
+			event:  func(l *liveUpdater) { l.vaUpdated(va(testNode, testDevicePath), va(testNode, limited)) },
 			queued: 1,
 		},
 		{
 			name:  "volume attachment of other node",
-			event: func(l *liveUpdater) { l.vaUpdated(va("node-2", nil), va("node-2", limited)) },
+			event: func(l *liveUpdater) { l.vaUpdated(va("node-2", testDevicePath), va("node-2", limited)) },
 		},
 		{
 			name:  "volume attachment unchanged",
@@ -359,8 +409,8 @@ func TestLiveEventHandlers(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			l, _ := newTestLive(t, nil)
-			setPod(t, l, testPod(testCtr))
+			l, _ := newTestLive(t, testDevicePath)
+			setPod(t, l, testPod(nil, testCtr))
 			tc.event(l)
 			if n := l.queue.Len(); n != tc.queued {
 				t.Errorf("queued pods: got %d, want %d", n, tc.queued)
@@ -386,7 +436,8 @@ func TestTrimPod(t *testing.T) {
 		},
 	}
 	want := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", UID: testUID},
+		ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", UID: testUID,
+			Annotations: map[string]string{"qos.linbit.com/riops": "1000"}},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{
 				{Name: "ctr", ContainerID: "containerd://ctr-1", State: corev1.ContainerState{Running: running}},
@@ -407,8 +458,8 @@ func TestLiveUpdatesFromInformers(t *testing.T) {
 	defer cancel()
 
 	podsDir, hostDir := testDirs(t)
-	va := testVA(nil)
-	pod := testPod(testCtr)
+	va := testVA(testDevicePath)
+	pod := testPod(nil, testCtr)
 	pod.Spec.NodeName = testNode
 	k8s := fake.NewClientset(va, pod)
 
@@ -448,15 +499,11 @@ func TestLiveUpdatesFromInformers(t *testing.T) {
 			t.Fatalf("no update, want %q", want)
 		}
 	}
-	setMetadata := func(metadata map[string]string) {
-		t.Helper()
-		va.Status.AttachmentMetadata = metadata
-		if _, err := k8s.StorageV1().VolumeAttachments().Update(ctx, va, metav1.UpdateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-	}
 
-	setMetadata(map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "1000"})
+	pod.Annotations = map[string]string{"qos.linbit.com/riops": "1000"}
+	if _, err := k8s.CoreV1().Pods("ns").Update(ctx, pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case got := <-updates:
 		t.Fatalf("update %q before the runtime connected", got)
@@ -467,7 +514,10 @@ func TestLiveUpdatesFromInformers(t *testing.T) {
 	}
 	expect("0:0 rbps=max wbps=max riops=1000 wiops=max")
 
-	setMetadata(map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/riops": "1000", "qos.linbit.com/wbps": "100Mi"})
+	va.Status.AttachmentMetadata = map[string]string{"qos.linbit.com/device": "/dev/drbd1000", "qos.linbit.com/wbps": "100Mi"}
+	if _, err := k8s.StorageV1().VolumeAttachments().Update(ctx, va, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	expect("0:0 rbps=max wbps=104857600 riops=1000 wiops=max")
 }
 
@@ -518,8 +568,8 @@ func reconcile(t *testing.T, l *liveUpdater, rt *fakeRuntime) []string {
 }
 
 // testPod returns the test pod with the given running containers, all named ctr.
-func testPod(running ...string) *corev1.Pod {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", UID: testUID}}
+func testPod(annotations map[string]string, running ...string) *corev1.Pod {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", UID: testUID, Annotations: annotations}}
 	for _, id := range running {
 		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
 			Name:        "ctr",
@@ -535,6 +585,11 @@ func setPod(t *testing.T, l *liveUpdater, pod *corev1.Pod) {
 	if err := l.pods.Update(pod); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func setPodAnnotations(t *testing.T, l *liveUpdater, annotations map[string]string) {
+	t.Helper()
+	setPod(t, l, testPod(annotations, testCtr))
 }
 
 func setVAMetadata(t *testing.T, l *liveUpdater, metadata map[string]string) {

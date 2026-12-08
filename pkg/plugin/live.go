@@ -28,8 +28,8 @@ const (
 	podSyncTimeout = 10 * time.Second
 )
 
-// liveUpdater updates io.max of running containers when their VolumeAttachment
-// limits change. It is the NRI handler with --live-updates.
+// liveUpdater updates io.max of running containers when their pod annotations
+// or VolumeAttachment limits change. It is the NRI handler with --live-updates.
 //
 // Running containers come from the pod status, not from the NRI Synchronize
 // request: that one carries every container of the node with its environment,
@@ -153,7 +153,7 @@ func (l *liveUpdater) Configure(_ context.Context, _, _, _ string) (api.EventMas
 
 // CreateContainer sets io.max like Plugin.CreateContainer and records the limits.
 func (l *liveUpdater) CreateContainer(_ context.Context, pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	limits, _ := l.resolveIOLimits(pod, container.GetName())
+	limits, _ := l.resolveIOLimits(pod, container.GetName(), l.podAnnotations(pod))
 	l.setApplied(container.GetId(), pod.GetUid(), byPV(limits))
 	return ioMaxAdjustment(pod, container, limits), nil, nil
 }
@@ -226,7 +226,7 @@ func (l *liveUpdater) reconcile(uid string) error {
 	next := map[string]map[string]ioLimit{}
 	for _, c := range runningContainers(pod) {
 		applied := l.appliedLimits(c.id)
-		limits, unresolved := l.resolveIOLimits(sandbox, c.name)
+		limits, unresolved := l.resolveIOLimits(sandbox, c.name, pod.Annotations)
 		desired := byPV(limits)
 		// Keep what was applied for volumes not found now, instead of lifting their limits.
 		for _, pv := range unresolved {
@@ -320,6 +320,15 @@ func (l *liveUpdater) podByUID(uid string) *corev1.Pod {
 	return pod
 }
 
+// podAnnotations returns the current annotations of the pod, or the sandbox
+// annotations, which are frozen at pod creation, if the pod is not cached.
+func (l *liveUpdater) podAnnotations(pod *api.PodSandbox) map[string]string {
+	if p := l.podByUID(pod.GetUid()); p != nil {
+		return p.Annotations
+	}
+	return pod.GetAnnotations()
+}
+
 func (l *liveUpdater) podAdded(obj interface{}) {
 	if pod, ok := obj.(*corev1.Pod); ok {
 		l.queue.Add(string(pod.UID))
@@ -332,7 +341,8 @@ func (l *liveUpdater) podUpdated(oldObj, newObj interface{}) {
 	if !ok1 || !ok2 {
 		return
 	}
-	if !slices.Equal(runningContainers(o), runningContainers(n)) {
+	if !maps.Equal(qosEntries(o.Annotations), qosEntries(n.Annotations)) ||
+		!slices.Equal(runningContainers(o), runningContainers(n)) {
 		l.queue.Add(string(n.UID))
 	}
 }
@@ -353,7 +363,8 @@ func (l *liveUpdater) vaAdded(obj interface{}) {
 	if !ok || va.Spec.NodeName != l.nodeName {
 		return
 	}
-	if len(qosEntries(va.Status.AttachmentMetadata)) > 0 {
+	md := va.Status.AttachmentMetadata
+	if len(qosEntries(md)) > 0 || md[linstorDevicePathKey] != "" {
 		l.enqueueAll()
 	}
 }
@@ -364,7 +375,8 @@ func (l *liveUpdater) vaUpdated(oldObj, newObj interface{}) {
 	if !ok1 || !ok2 || n.Spec.NodeName != l.nodeName {
 		return
 	}
-	if !maps.Equal(qosEntries(o.Status.AttachmentMetadata), qosEntries(n.Status.AttachmentMetadata)) {
+	om, nm := o.Status.AttachmentMetadata, n.Status.AttachmentMetadata
+	if !maps.Equal(qosEntries(om), qosEntries(nm)) || om[linstorDevicePathKey] != nm[linstorDevicePathKey] {
 		l.enqueueAll()
 	}
 }
@@ -420,7 +432,7 @@ func indexPodByUID(obj interface{}) ([]string, error) {
 }
 
 // trimPod keeps only what the plugin reads, to save memory: the pod name,
-// namespace, UID and running containers.
+// namespace, UID, qos annotations and running containers.
 func trimPod(obj interface{}) (interface{}, error) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
@@ -432,6 +444,7 @@ func trimPod(obj interface{}) (interface{}, error) {
 			Namespace:       pod.Namespace,
 			UID:             pod.UID,
 			ResourceVersion: pod.ResourceVersion,
+			Annotations:     qosEntries(pod.Annotations),
 		},
 		Status: corev1.PodStatus{
 			InitContainerStatuses:      trimStatuses(pod.Status.InitContainerStatuses),
